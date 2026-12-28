@@ -1,0 +1,63 @@
+name: knowledge
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg15
+    environment:
+      POSTGRES_DB: knowledge
+      POSTGRES_USER: knowledge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-knowledge_dev}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U knowledge -d knowledge"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    ports:
+      - "8010:8000"
+    environment:
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-v4}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-10}
+      EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-60}
+      EMBEDDING_MAX_RETRIES: ${EMBEDDING_MAX_RETRIES:-2}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      CONTEXTUAL_ENABLED: ${CONTEXTUAL_ENABLED:-true}
+      CONTEXTUAL_MODEL: ${CONTEXTUAL_MODEL:-deepseek-flash}
+      CONTEXTUAL_REASONING_EFFORT: ${CONTEXTUAL_REASONING_EFFORT:-}
+      CONTEXTUAL_BASE_URL: ${CONTEXTUAL_BASE_URL:-https://api.deepseek.com}
+      CONTEXTUAL_CACHE_ENABLED: ${CONTEXTUAL_CACHE_ENABLED:-true}
+      CONTEXTUAL_TOKEN_BUDGET: ${CONTEXTUAL_TOKEN_BUDGET:-48}
+      CONTEXTUAL_TIMEOUT: ${CONTEXTUAL_TIMEOUT:-30}
+      CONTEXTUAL_MAX_RETRIES: ${CONTEXTUAL_MAX_RETRIES:-2}
+      CONTEXTUAL_CONCURRENCY: ${CONTEXTUAL_CONCURRENCY:-3}
+      CONTEXTUAL_PROMPT_VERSION: ${CONTEXTUAL_PROMPT_VERSION:-v1}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://knowledge:knowledge_dev@postgres:5432/knowledge}
+    volumes:
+      - knowledge-data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "5175:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  knowledge-data:
+  postgres-data:

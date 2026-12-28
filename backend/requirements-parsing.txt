@@ -1,0 +1,11 @@
+# 固定经验证的文档解析版本
+docling==2.70.0
+docling-core==2.61.0
+docling-ibm-models==3.11.0
+docling-parse==4.7.3
+rapidocr==3.6.0
+opencv-python<4.12
+numpy<2
+transformers==4.46.3
+tokenizers==0.20.3
+pydantic>=2.10.3,<3
