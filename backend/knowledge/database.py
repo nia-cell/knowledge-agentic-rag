@@ -1,11 +1,14 @@
 """PostgreSQL 数据访问。每次写入使用独立事务，片段与向量一起提交。"""
 import hashlib
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+
+from .vector_search import VectorSearch
 
 
 DEFAULT_KB_ID = UUID("00000000-0000-4000-8000-000000000001")
@@ -23,14 +26,27 @@ class DocumentConflict(ValueError):
 class Database:
     def __init__(self, dsn: str):
         self.dsn = dsn
+        self.vectors = VectorSearch()
 
     def connect(self):
         return psycopg.connect(self.dsn, row_factory=dict_row)
+
+    def business(self):
+        return self.connect()
+
+    @contextmanager
+    def snapshot(self, kb_id):
+        with self.connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            yield conn, self.search_state(conn, kb_id)
 
     def initialize(self):
         with self.connect() as conn:
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
             conn.execute(schema)
+        # 表结构先提交，避免建图期间持有初始化 DDL 的排他锁。
+        with self.connect() as conn:
+            self.vectors.initialize(conn)
 
     def backfill_document_hashes(self):
         """只填充历史元数据，不改变文档 ID、版本或索引。"""
@@ -245,6 +261,16 @@ class Database:
                    FROM knowledge_bases k ORDER BY k.created_at, k.id"""
             ).fetchall()
 
+    def update_knowledge_base(self, kb_id, name, description, expected_updated_at):
+        with self.connect() as conn:
+            base = conn.execute("SELECT * FROM knowledge_bases WHERE id=%s FOR UPDATE", (kb_id,)).fetchone()
+            if not base:
+                raise KeyError("知识库不存在或已删除")
+            if base["updated_at"] != expected_updated_at:
+                raise DocumentConflict("知识库已变化，请重新打开编辑窗口")
+            return conn.execute("""UPDATE knowledge_bases SET name=%s, description=%s,
+                updated_at=clock_timestamp() WHERE id=%s RETURNING *""", (name, description, kb_id)).fetchone()
+
     def create_knowledge_base(self, kb_id, name, description):
         with self.connect() as conn:
             return conn.execute(
@@ -303,19 +329,44 @@ class Database:
                    WHERE d.knowledge_base_id = %s AND c.chunk_type = 'child'""", (kb_id,)
             ).fetchone()["total"]
 
-    def retrieval_rows(self, kb_id):
-        with self.connect() as conn:
-            self.require_knowledge_base(conn, kb_id)
-            return conn.execute(
-                """SELECT c.id AS chunk_id, c.document_id, c.parent_id, c.chunk_type, c.content,
-                          c.context_text, c.retrieval_text, c.retrieval_mode, c.context_status,
-                          c.fallback_reason, c.context_metadata,
-                           c.chunk_index, c.page_number, c.legacy_chunk_id, d.title, d.knowledge_base_id,
-                           c.heading_path, c.page_numbers, c.protected_terms
-                   FROM chunks c JOIN documents d ON c.document_id = d.id
-                   WHERE d.knowledge_base_id = %s AND c.chunk_type = 'child'
-                     AND d.status = 'completed' ORDER BY c.id""", (kb_id,)
-            ).fetchall()
+    def advance_bm25(self, conn, kb_id, tail_document=None):
+        return conn.execute("""
+            INSERT INTO bm25_versions (knowledge_base_id, version, tail_document) VALUES (%s, 1, %s)
+            ON CONFLICT (knowledge_base_id) DO UPDATE SET version = bm25_versions.version + 1,
+                tail_document = EXCLUDED.tail_document
+            RETURNING version
+        """, (kb_id, tail_document)).fetchone()["version"]
+
+    def save_snapshots(self, conn, snapshots):
+        if snapshots:
+            with conn.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO bm25_snapshots (chunk_id, signature, counts) VALUES (%s,%s,%s)
+                    ON CONFLICT (chunk_id) DO UPDATE SET signature=EXCLUDED.signature, counts=EXCLUDED.counts
+                """, [(cid, signature, Jsonb(counts)) for cid, signature, counts in snapshots])
+
+    def retrieval_rows(self, kb_id, document_ids=None, conn=None):
+        if conn is None:
+            with self.connect() as connection:
+                self.require_knowledge_base(connection, kb_id)
+                return self.retrieval_rows(kb_id, document_ids, connection)
+        params = [kb_id]
+        predicate = ""
+        if document_ids is not None:
+            predicate = " AND c.document_id = ANY(%s::uuid[])"
+            params.append(list(document_ids))
+        return conn.execute(
+            """SELECT c.id AS chunk_id, c.document_id, c.parent_id, c.chunk_type, c.content,
+                      c.context_text, c.retrieval_text, c.retrieval_mode, c.context_status,
+                      c.fallback_reason, c.context_metadata,
+                       c.chunk_index, c.page_number, c.legacy_chunk_id, d.title, d.knowledge_base_id,
+                       c.heading_path, c.page_numbers, c.protected_terms,
+                      snap.signature AS _signature, snap.counts AS _counts
+               FROM chunks c JOIN documents d ON c.document_id = d.id
+               LEFT JOIN bm25_snapshots snap ON snap.chunk_id = c.id
+               WHERE d.knowledge_base_id = %s AND c.chunk_type = 'child'
+                 AND d.status = 'completed'""" + predicate + " ORDER BY c.id", params
+        ).fetchall()
 
     def chunks_needing_embedding(self, model, dimension):
         """返回尚未使用当前模型和维度向量化的可检索子块。"""
@@ -341,27 +392,21 @@ class Database:
                     (vector, model, chunk_id),
                 )
 
+    def search_state(self, conn, kb_id):
+        self.require_knowledge_base(conn, kb_id)
+        return conn.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM chunks c JOIN documents d ON c.document_id = d.id
+                WHERE d.knowledge_base_id = %s AND c.chunk_type = 'child' AND d.status = 'completed'
+            ) AS populated, COALESCE(v.version, 0) AS version, v.tail_document
+            FROM (SELECT 1) AS seed LEFT JOIN bm25_versions v ON v.knowledge_base_id = %s
+        """, (kb_id, kb_id)).fetchone()
+
     def vector_search(self, kb_id, embedding, model, top_k):
-        """精确 L2 召回，平方距离保持与旧 ChromaDB 默认距离的语义一致。"""
         with self.connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             self.require_knowledge_base(conn, kb_id)
-            rows = conn.execute(
-                """SELECT c.id AS chunk_id, c.document_id, c.parent_id, c.chunk_type, c.content,
-                          c.context_text, c.retrieval_text, c.retrieval_mode, c.context_status,
-                          c.fallback_reason, c.context_metadata,
-                           c.chunk_index, c.page_number, c.legacy_chunk_id, d.title, d.knowledge_base_id,
-                           c.heading_path, c.page_numbers, c.protected_terms,
-                          c.embedding <-> %s::vector AS distance
-                   FROM chunks c JOIN documents d ON c.document_id = d.id
-                   WHERE d.knowledge_base_id = %s AND c.chunk_type = 'child' AND d.status = 'completed'
-                     AND c.embedding_model = %s AND vector_dims(c.embedding) = %s
-                   ORDER BY distance, c.id LIMIT %s""",
-                (vector_literal(embedding), kb_id, model, len(embedding), top_k)
-            ).fetchall()
-            for rank, row in enumerate(rows, 1):
-                row["score"] = round(1 - row.pop("distance") ** 2, 4)
-                row["rank"] = rank
-            return rows
+            return self.vectors.run(conn, kb_id, vector_literal(embedding), model, len(embedding), top_k)
 
     def chunk_counts(self, kb_id):
         with self.connect() as conn:

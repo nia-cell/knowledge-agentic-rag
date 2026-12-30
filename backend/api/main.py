@@ -7,13 +7,21 @@ from pathlib import Path
 from uuid import UUID
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 from psycopg.errors import UniqueViolation
 
 from ingestion.document_loader import DocumentParseError, SUPPORTED_SUFFIXES
 from ingestion.models import DocumentBlock, ParsedDocument
+from api.workspace import router as workspace_router
+from api.access import router as access_router
+from api.permissions import bind, guard_response, router as permission_router, verify_mode
+from knowledge.tenancy import enabled
+from knowledge.accounts import store
 from knowledge.database import DEFAULT_KB_ID, DocumentConflict
 from knowledge.knowledge_base import KnowledgeBase
 from knowledge.embedding import EmbeddingError
@@ -30,15 +38,30 @@ async def lifespan(app: FastAPI):
         "DATABASE_URL", "postgresql://knowledge:knowledge_dev@localhost:5433/knowledge"
     )
     app.state.knowledge_base = await asyncio.to_thread(KnowledgeBase, database_url, path)
+    app.state.accounts = await asyncio.to_thread(store, app.state.knowledge_base.db)
+    await asyncio.to_thread(verify_mode)
     yield
 
 
-app = FastAPI(title="Knowledge 知识库服务", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Knowledge 知识库服务", version="0.2.0", lifespan=lifespan,
+              dependencies=[Depends(bind)])
+app.include_router(access_router)
+app.include_router(permission_router)
+app.include_router(workspace_router)
+app.middleware("http")(guard_response)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    if request.scope["route"].path.startswith("/auth/"):
+        return JSONResponse(status_code=422, content={"detail": "请检查账号、密码长度及角色设置"})
+    return await request_validation_exception_handler(request, exc)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5175", "http://127.0.0.1:5175"],
     allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization", "X-Upload-ID"],
 )
 
 
@@ -97,7 +120,7 @@ async def run_db(func, *args):
 
 @app.get("/health", tags=["服务状态"])
 async def health(request: Request):
-    count = await run_db(request.app.state.knowledge_base.db.total_child_count)
+    count = 0 if enabled() else await run_db(request.app.state.knowledge_base.db.total_child_count)
     return {"status": "ok", "total_chunks": count}
 
 
@@ -108,8 +131,20 @@ async def list_knowledge_bases(request: Request):
 
 @app.post("/knowledge/bases", tags=["知识库"], status_code=201)
 async def create_knowledge_base(body: KnowledgeBaseInput, request: Request):
+    request.state.audit_label = body.name
     try:
         return await run_db(request.app.state.knowledge_base.create_knowledge_base, body.name, body.description)
+    except UniqueViolation as exc:
+        raise HTTPException(409, "知识库名称已存在") from exc
+
+
+@app.put("/knowledge/bases/{knowledge_base_id}", tags=["知识库"])
+async def update_knowledge_base(knowledge_base_id: UUID, body: KnowledgeBaseInput, request: Request,
+                                expected_updated_at: datetime = Query(...)):
+    """仅更新名称和描述。提交知识库列表中的 updated_at，防止覆盖他人的修改。"""
+    try:
+        return await run_db(request.app.state.knowledge_base.db.update_knowledge_base,
+                            knowledge_base_id, body.name, body.description, expected_updated_at)
     except UniqueViolation as exc:
         raise HTTPException(409, "知识库名称已存在") from exc
 
@@ -147,6 +182,7 @@ async def get_chunk(request: Request, chunk_id: UUID):
 @app.get("/knowledge/stats", tags=["知识库"])
 async def knowledge_stats(request: Request, knowledge_base_id: UUID = DEFAULT_KB_ID):
     kb = request.app.state.knowledge_base
+    knowledge_base_id = getattr(request.state,"resolved_kb",knowledge_base_id)
     count = await run_db(kb.db.count, knowledge_base_id)
     counts = await run_db(kb.db.chunk_counts, knowledge_base_id)
     return {"total_chunks": count, "knowledge_base_id": knowledge_base_id, **counts}
@@ -160,6 +196,7 @@ async def import_documents(request: Request, documents: list[DocInput], knowledg
         for doc in documents
     ]
     report = {}
+    request.state.audit_label = records[0]["title"] if records else ""
     added = await run_db(kb.add_documents, records, knowledge_base_id, report)
     return {
         **report,
@@ -173,7 +210,7 @@ async def import_documents(request: Request, documents: list[DocInput], knowledg
 @app.post("/knowledge/add", tags=["知识库"])
 async def add_knowledge(body: BatchDocInput, request: Request, knowledge_base_id: UUID = DEFAULT_KB_ID):
     """导入文本，使用标题层级父块、递归子块及专业词保护。支持 Markdown 标题。"""
-    return await import_documents(request, body.documents, knowledge_base_id)
+    return await import_documents(request, body.documents, getattr(request.state,"resolved_kb",knowledge_base_id))
 
 
 @app.get("/knowledge/documents/{document_id}", tags=["文档"])
@@ -185,9 +222,11 @@ async def get_document(request: Request, document_id: UUID):
 @app.post("/knowledge/upload", tags=["知识库"])
 async def upload_knowledge(request: Request, file: UploadFile = File(...),
                            knowledge_base_id: UUID = DEFAULT_KB_ID):
-    """支持 PDF（包含扫描件）、DOCX、PPTX、Markdown、HTML、TXT 和 JSON。"""
+    """支持 PDF（包含扫描件）、DOCX、PPTX、XLSX、Markdown、HTML、TXT 和 JSON。"""
+    knowledge_base_id = getattr(request.state,"resolved_kb",knowledge_base_id)
     try:
         filename = Path((file.filename or "unknown").replace(chr(92), "/")).name
+        request.state.audit_label = filename
         suffix = Path(filename).suffix.lower()
         if suffix not in SUPPORTED_SUFFIXES:
             raise HTTPException(400, "不支持的文件格式")
@@ -222,6 +261,7 @@ async def search(
     knowledge_base_id: UUID = DEFAULT_KB_ID,
 ):
     """在指定知识库内独立返回向量召回和 BM25 召回，每路最多 top_k 条。"""
+    knowledge_base_id = getattr(request.state,"resolved_kb",knowledge_base_id)
     query = query.strip()
     if not query:
         raise HTTPException(422, "query 不能为空")

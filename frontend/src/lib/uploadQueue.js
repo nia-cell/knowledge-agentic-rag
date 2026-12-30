@@ -1,4 +1,4 @@
-export const FILE_ACCEPT = '.txt,.md,.markdown,.json,.pdf,.docx,.pptx,.html,.htm'
+export const FILE_ACCEPT = '.txt,.md,.markdown,.json,.pdf,.docx,.pptx,.xlsx,.html,.htm'
 export const MAX_FILE_SIZE = 10 * 1024 * 1024
 
 export function validateFile(file) {

@@ -73,6 +73,50 @@ class DocumentUpdateTests(unittest.TestCase):
         return self.client.put(f"/knowledge/documents/{did}/content", params={"expected_version": version},
                                json={"title": title, "content": text})
 
+    def test_snapshots_restore_repair_and_cascade(self):
+        from uuid import UUID
+        kb = UUID(self.kb)
+        did = self.add()
+        service = self.service
+        with patch.object(service, "_tokenize", side_effect=AssertionError("retokenized")):
+            service._rebuild_bm25_index(kb)
+        with service.db.connect() as conn:
+            cid = conn.execute("SELECT id FROM chunks WHERE document_id=%s AND chunk_type='child'",
+                               (did,)).fetchone()["id"]
+            conn.execute("UPDATE bm25_snapshots SET counts='{}' WHERE chunk_id=%s", (cid,))
+        with patch.object(service, "_tokenize", wraps=service._tokenize) as tokenize:
+            service._rebuild_bm25_index(kb)
+            self.assertEqual(tokenize.call_count, 1)
+        result = service.search("ABC123", kb_id=kb)["bm25_results"]
+        self.assertEqual(result[0]["chunk_id"], cid)
+        self.assertNotIn("_counts", result[0])
+        self.assertNotIn("_signature", result[0])
+        service.delete_document(UUID(did))
+        with service.db.connect() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM bm25_snapshots WHERE chunk_id=%s",
+                                           (cid,)).fetchone())
+
+    def test_independent_worker_write_during_search(self):
+        from uuid import UUID
+        from knowledge.knowledge_base import KnowledgeBase
+        kb = UUID(self.kb)
+        did = UUID(self.add())
+        peer = KnowledgeBase(os.environ["DATABASE_URL"], str(Path(self.directory.name) / "peer"))
+        reader = self.service
+        original_run = reader.db.vectors.run
+
+        def commit_before_vector(*args):
+            peer.update_document(did, text={"title": "revised", "content": "NEXT7799"}, expected_version=1)
+            return original_run(*args)
+
+        with patch.object(reader.db.vectors, "run", side_effect=commit_before_vector):
+            before = reader.search("ABC123", kb_id=kb)
+        after = reader.search("NEXT7799", kb_id=kb)
+        for route in ("vector_results", "bm25_results"):
+            self.assertIn("ABC123", before[route][0]["content"])
+            self.assertIn("NEXT7799", after[route][0]["content"])
+        self.assertEqual(reader._bm25_indexes[kb].tail, peer._bm25_indexes[kb].tail)
+
     def test_text_update_skip_search_conflict_and_reindex(self):
         did = self.add()
         old = self.get(did)

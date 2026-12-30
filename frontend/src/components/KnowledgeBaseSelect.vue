@@ -1,23 +1,25 @@
 <template>
   <section class="knowledge-base-bar" aria-label="当前知识库">
-    <label for="knowledge-base-select">当前知识库</label>
-    <select id="knowledge-base-select" :value="selectedId" :disabled="busy || loading || creating || deleting || preparingDelete || !bases.length" @change="choose">
+    <label for="knowledge-base-select"><Glyph name="book"/>当前知识库</label>
+    <select id="knowledge-base-select" :value="selectedId" :disabled="busy || loading || saving || deleting || readingBase || !bases.length" @change="choose">
       <option v-if="!bases.length" value="">{{ loading ? '加载中…' : '暂无知识库' }}</option>
       <option v-for="base in bases" :key="base.id" :value="base.id">{{ base.name }}</option>
     </select>
-    <button type="button" class="quiet-button" :disabled="busy || loading || creating || deleting || preparingDelete" @click="openCreate">新建知识库</button>
-    <button type="button" class="delete-button" :disabled="busy || loading || creating || deleting || preparingDelete || !selectedId" @click="openDelete">{{ preparingDelete ? '读取中…' : '删除知识库' }}</button>
+    <span class="chunk-total"><strong>{{ count }}</strong> 个知识片段</span>
+    <button type="button" class="quiet-button" :disabled="busy || loading || saving || deleting || readingBase" v-if="canWrite" @click="openCreate"><Glyph name="plus"/>新建知识库</button>
+    <button type="button" class="quiet-button" :disabled="busy || loading || saving || deleting || readingBase || !selectedId" v-if="canWrite" @click="openExisting('edit')"><Glyph name="edit"/>编辑知识库</button>
+    <button type="button" class="delete-button" :disabled="busy || loading || saving || deleting || readingBase || !selectedId" v-if="canDelete" @click="openExisting('delete')"><Glyph name="trash"/>删除知识库</button>
     <button v-if="errorMessage" type="button" class="mini-button" :disabled="busy || loading" @click="loadBases">重新加载</button>
     <p v-if="errorMessage" class="danger" role="alert">{{ errorMessage }}</p>
-    <dialog ref="dialog" class="base-dialog" aria-labelledby="base-create-title" @cancel="cancelDialog">
-      <form @submit.prevent="createBase">
-        <h3 id="base-create-title">新建知识库</h3>
-        <label>知识库名称<input v-model="name" required maxlength="100" :disabled="creating" /></label>
-        <label>描述（选填）<textarea v-model="description" rows="3" :disabled="creating"></textarea></label>
-        <p v-if="createError" class="danger" role="alert">{{ createError }}</p>
+    <dialog ref="dialog" class="base-dialog" aria-labelledby="base-form-title" @cancel="cancelDialog">
+      <form @submit.prevent="saveBase">
+        <h3 id="base-form-title">{{ editTarget ? '编辑知识库' : '新建知识库' }}</h3>
+        <label>知识库名称<input v-model="name" required maxlength="100" :disabled="saving" /></label>
+        <label>描述（选填）<textarea v-model="description" rows="3" :disabled="saving"></textarea></label>
+        <p v-if="saveError" class="danger" role="alert">{{ saveError }}</p>
         <div class="base-dialog-actions">
-          <button type="button" class="quiet-button" :disabled="creating" @click="dialog.close()">取消</button>
-          <button type="submit" :disabled="creating || !name.trim()">{{ creating ? '创建中…' : '创建并切换' }}</button>
+          <button type="button" class="quiet-button" :disabled="saving" @click="dialog.close()">取消</button>
+          <button type="submit" :disabled="saving || !name.trim()">{{ editTarget ? (saving ? '保存中…' : '保存修改') : (saving ? '创建中…' : '创建并切换') }}</button>
         </div>
       </form>
     </dialog>
@@ -37,23 +39,27 @@
 
 <script setup>
 import { onMounted, ref } from 'vue'
-import { DEFAULT_KB_ID, requestKnowledgeBases, createKnowledgeBase, deleteKnowledgeBase } from '../lib/knowledge'
+import { DEFAULT_KB_ID, requestKnowledgeBases, createKnowledgeBase, updateKnowledgeBase, deleteKnowledgeBase } from '../lib/knowledge'
 
 const props = defineProps({
+  count: [Number, String],
+  canWrite: Boolean,
+  canDelete: Boolean,
   selectedId: { type: String, default: '' },
   busy: { type: Boolean, default: false },
 })
 const emit = defineEmits(['select', 'busy', 'deleted'])
 const bases = ref([])
 const loading = ref(false)
-const creating = ref(false)
+const saving = ref(false)
+const editTarget = ref(null)
 const name = ref('')
 const description = ref('')
 const errorMessage = ref('')
-const createError = ref('')
+const saveError = ref('')
 const dialog = ref(null)
 const deleting = ref(false)
-const preparingDelete = ref(false)
+const readingBase = ref(false)
 const deleteTarget = ref(null)
 const deleteDialog = ref(null)
 const deleteError = ref('')
@@ -90,33 +96,45 @@ async function loadBases() {
   }
 }
 function openCreate() {
-  name.value = ''
-  description.value = ''
-  createError.value = ''
+  openForm(null)
+}
+function openForm(target) {
+  editTarget.value = target
+  name.value = target?.name ?? ''
+  description.value = target?.description ?? ''
+  saveError.value = ''
   dialog.value.showModal()
 }
 function cancelDialog(event) {
-  if (creating.value) event.preventDefault()
+  if (saving.value) event.preventDefault()
 }
-async function createBase() {
-  if (creating.value || !name.value.trim()) return
-  creating.value = true
-  createError.value = ''
+async function saveBase() {
+  if (saving.value || !name.value.trim()) return
+  saving.value = true
+  saveError.value = ''
   try {
-    const base = await createKnowledgeBase(name.value.trim(), description.value.trim())
-    bases.value.push(base)
+    const target = editTarget.value
+    let base
+    if (target) {
+      const updated = await updateKnowledgeBase(target, name.value.trim(), description.value.trim())
+      base = { ...target, ...updated }
+      bases.value = bases.value.map(item => item.id === base.id ? base : item)
+    } else {
+      base = await createKnowledgeBase(name.value.trim(), description.value.trim())
+      bases.value.push(base)
+    }
     errorMessage.value = ''
     dialog.value.close()
     select(base)
   } catch (error) {
-    createError.value = error.message
+    saveError.value = error.message
   } finally {
-    creating.value = false
+    saving.value = false
   }
 }
-async function openDelete() {
-  if (props.busy || preparingDelete.value || deleting.value || !props.selectedId) return
-  preparingDelete.value = true
+async function openExisting(action) {
+  if (props.busy || readingBase.value || deleting.value || !props.selectedId) return
+  readingBase.value = true
   emit('busy', true)
   let target
   let loaded = false
@@ -127,13 +145,17 @@ async function openDelete() {
   } catch (error) {
     errorMessage.value = '读取知识库失败：' + error.message
   } finally {
-    preparingDelete.value = false
+    readingBase.value = false
     emit('busy', false)
   }
   if (!loaded) return
   if (!target) {
     select(bases.value[0] || null)
     errorMessage.value = '原知识库已不存在，已刷新列表。'
+    return
+  }
+  if (action === 'edit') {
+    openForm(target)
     return
   }
   deleteTarget.value = { ...target }

@@ -1,0 +1,37 @@
+# Combine with docker-compose.yml only after configuring separate credentials.
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-knowledge}
+      MYSQL_USER: ${MYSQL_USER:-knowledge}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h127.0.0.1 -u$$MYSQL_USER -D$$MYSQL_DATABASE -e 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    restart: unless-stopped
+
+  backend:
+    environment:
+      KNOWLEDGE_DB_MODE: dual
+      KNOWLEDGE_TENANCY: ${KNOWLEDGE_TENANCY:-off}
+      KB_READER_PASSWORD: ${KB_READER_PASSWORD:-}
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-knowledge}
+      MYSQL_USER: ${MYSQL_USER:-knowledge}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+      EMBEDDING_REVISION: ${EMBEDDING_REVISION:-1}
+      INDEX_RETRY_SECONDS: ${INDEX_RETRY_SECONDS:-5}
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+volumes:
+  mysql-data:
+

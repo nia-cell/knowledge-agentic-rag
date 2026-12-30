@@ -2,11 +2,12 @@
   <section class="knowledge-import" :aria-labelledby="'import-heading-' + knowledgeBaseId">
     <div class="import-heading">
       <h2 :id="'import-heading-' + knowledgeBaseId">导入知识</h2>
+      <span v-if="tenancy"><Glyph name="shield"/>新文档默认仅上传者和企业管理员可见，可在分块详情中授权</span>
     </div>
     <div class="import-methods">
       <section class="workspace-card import-workspace" :aria-labelledby="'text-import-heading-' + knowledgeBaseId">
         <div class="card-heading">
-          <h3 :id="'text-import-heading-' + knowledgeBaseId">手动添加文本</h3>
+          <h3 :id="'text-import-heading-' + knowledgeBaseId"><Glyph name="edit"/>手动添加文本</h3>
           <span class="meta-chip">适合短说明与 FAQ</span>
         </div>
         <form @submit.prevent="submitText">
@@ -21,15 +22,15 @@
 
       <section class="workspace-card import-workspace" :aria-labelledby="'file-import-heading-' + knowledgeBaseId" :aria-busy="uploading">
         <div class="card-heading">
-          <h3 :id="'file-import-heading-' + knowledgeBaseId">上传文件</h3>
+          <h3 :id="'file-import-heading-' + knowledgeBaseId"><Glyph name="upload"/>上传文件</h3>
           <span class="meta-chip">支持批量选择</span>
         </div>
-        <button type="button" class="file-picker" :disabled="working" @click="fileInput.click()">
-          <span class="file-picker-symbol" aria-hidden="true">↑</span>
-          <strong>选择一个或多个文件</strong>
+        <button type="button" class="file-picker" :class="{dragging}" @dragover.prevent="dragging=!working" @dragleave="dragging=false" @drop.prevent="dropFiles" :disabled="working" @click="fileInput.click()">
+          <span class="file-picker-symbol" aria-hidden="true"><Glyph name="upload"/></span>
+          <strong>{{ dragging ? '松开以加入队列' : '拖拽文件到这里，或点击选择' }}</strong>
         </button>
         <input ref="fileInput" type="file" :accept="FILE_ACCEPT" multiple hidden :disabled="working" aria-label="选择知识库文件" @change="selectFiles" />
-        <p class="muted upload-hint">PDF、DOCX、PPTX、Markdown、HTML、TXT、JSON · 每个文件最大 10 MiB</p>
+        <p class="muted upload-hint">支持 PDF、DOCX、PPTX、XLSX、Markdown、HTML、TXT、JSON<br />单个文件最大 10 MiB</p>
         <template v-if="queue.length">
           <div class="upload-summary" role="status">
             <strong>已处理 {{ finished }} / {{ queue.length }} 个文件</strong>
@@ -48,6 +49,12 @@
                 <button v-if="item.status === 'failed'" type="button" class="mini-button" :disabled="working" @click="retryOne(item)">重试</button>
                 <button type="button" class="mini-button" :aria-label="'移除文件 ' + item.name" :disabled="working" @click="remove(item)">移除</button>
               </div>
+              <div class="stages" v-if="!['duplicate','invalid'].includes(item.status)" aria-label="导入阶段">
+                <span v-for="(name,i) in steps" :key="name" :class="{
+                  finished:item.status==='success'||(item.status==='processing' && i<item.stage),
+                  current:item.status==='processing' && i===item.stage
+                }">{{ name }}</span>
+              </div>
             </li>
           </ul>
           <div class="upload-actions">
@@ -65,10 +72,11 @@
 
 <script setup>
 import { computed, ref } from 'vue'
-import { addKnowledge, uploadKnowledge } from '../lib/knowledge'
+import { addKnowledge, uploadKnowledge, accessRequest } from '../lib/knowledge'
 import { FILE_ACCEPT, createQueueItem, fileKey, processQueue, sizeLabel } from '../lib/uploadQueue'
 
-const props = defineProps({ knowledgeBaseId: { type: String, required: true }, blocked: { type: Boolean, default: false } })
+const props = defineProps({
+  tenancy: Boolean, knowledgeBaseId: { type: String, required: true }, blocked: { type: Boolean, default: false } })
 const emit = defineEmits(['imported', 'busy'])
 const title = ref('')
 const content = ref('')
@@ -94,11 +102,21 @@ function statusLabel(status) {
 function statusClass(status) {
   return { queued: 'off', processing: 'pending', success: 'done', duplicate: 'off', failed: 'warn', invalid: 'warn' }[status]
 }
-function selectFiles(event) {
+const dragging=ref(false)
+const steps=['上传','解析','分块','向量化','入库']
+function dropFiles(event){
+  dragging.value=false
+  queueFiles(event.dataTransfer.files)
+}
+function selectFiles(event){
+  queueFiles(event.target.files)
+  event.target.value=''
+}
+function queueFiles(files) {
   if (working.value) return
   const known = new Set(queue.value.map(item => item.id))
   let duplicates = 0
-  for (const file of event.target.files || []) {
+  for (const file of files || []) {
     if (known.has(fileKey(file))) {
       duplicates++
       continue
@@ -107,8 +125,23 @@ function selectFiles(event) {
     known.add(item.id)
     queue.value.push(item)
   }
-  event.target.value = ''
   selectionMessage.value = duplicates ? '已忽略 ' + duplicates + ' 个列表中已有的文件' : ''
+}
+async function trackedUpload(file, baseId) {
+  const item=queue.value.find(row=>row.file===file)
+  const job=props.tenancy && globalThis.crypto?.randomUUID?.()
+  item.stage=job ? 0 : -1
+  let done=false, timer
+  async function poll(){
+    try {
+      const {stage}=await accessRequest('progress/'+job)
+      if(!done && Number.isInteger(stage))item.stage=stage
+    } catch { if(!done)item.stage=-1 }
+    if(!done)timer=setTimeout(poll,600)
+  }
+  if(job)timer=setTimeout(poll,300)
+  try { return await uploadKnowledge(file, baseId, job) }
+  finally { done=true;clearTimeout(timer) }
 }
 function remove(item) {
   if (!working.value) queue.value = queue.value.filter(row => row.id !== item.id)
@@ -120,7 +153,7 @@ async function runUpload(selected) {
   emit('busy', true)
   selectionMessage.value = ''
   try {
-    await processQueue(selected, file => uploadKnowledge(file, baseId), data => emit('imported', data))
+    await processQueue(selected, file => trackedUpload(file, baseId), data => emit('imported', data))
   } finally {
     uploading.value = false
     emit('busy', false)

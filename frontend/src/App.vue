@@ -1,50 +1,51 @@
 <template>
   <main class="app-shell app-shell-knowledge">
-    <header class="topbar">
-      <a class="brand" href="/">
-        <span class="brand-mark">K</span>
-        <span class="brand-name">Knowledge</span>
-      </a>
-      <div class="topbar-tools">
-        <span class="environment-pill">
-          <i :class="connected ? 'online' : 'offline'"></i>
-          {{ connected ? '服务已连接' : '服务未连接' }}
-        </span>
-        <a class="docs-link" href="http://localhost:8010/docs" target="_blank" rel="noopener">API 文档</a>
-        <button class="quiet-button" :disabled="scopeBusy" @click="refreshCurrent">刷新</button>
-      </div>
-    </header>
-
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark"><Glyph name="layers" /></span><span class="brand-name">知识中枢</span></div>
+      <nav class="view-tabs" aria-label="视图切换">
+        <template v-for="item in menu" :key="item.key">
+          <div v-if="item.group" class="nav-caption">{{ item.group }}</div>
+          <button class="view-tab" :class="{active:activeView===item.key}" :aria-current="activeView===item.key?'page':undefined"
+            :disabled="updatingDocument || deletingDocument || deletingKnowledgeBase" @click="switchView(item.key)">
+            <Glyph :name="item.icon"/>{{ item.title }}
+          </button>
+        </template>
+      </nav>
+      <slot />
+      <a class="docs-link" href="http://localhost:8010/docs" target="_blank" rel="noopener"><Glyph name="book"/>API 文档 ↗</a>
+    </aside>
     <section class="page page-knowledge">
       <div class="page-heading">
-        <div class="heading-copy">
-          <h1>知识库</h1>
+        <h1>{{ menu.find(item=>item.key===activeView)?.title }}</h1>
+        <div class="topbar-tools">
+          <span class="environment-pill">
+            <i :class="connected ? 'online' : 'offline'"></i>
+            {{ connected ? '服务已连接' : '服务未连接' }}
+          </span>
+          <button class="quiet-button" :disabled="scopeBusy" @click="refreshCurrent"><Glyph name="sync"/>刷新</button>
         </div>
-        <div class="count-display"><strong>{{ knowledgeCount }}</strong><span>知识片段</span></div>
       </div>
-
-      <KnowledgeBaseSelect :selected-id="selectedKnowledgeBaseId" :busy="scopeBusy" @select="selectKnowledgeBase"
+      <KnowledgeBaseSelect v-show="activeView!=='activity'" :count="knowledgeCount" :can-write="canWrite" :can-delete="canDelete" :selected-id="selectedKnowledgeBaseId" :busy="scopeBusy" @select="selectKnowledgeBase"
         @busy="deletingKnowledgeBase = $event" @deleted="handleKnowledgeBaseDeleted" />
-
-      <nav class="view-tabs" aria-label="视图切换">
-        <button class="view-tab" :class="{ active: activeView === 'search' }" type="button" :disabled="updatingDocument || deletingDocument || deletingKnowledgeBase" @click="switchView('search')">检索与导入</button>
-        <button class="view-tab" :class="{ active: activeView === 'chunks' }" type="button" :disabled="updatingDocument || deletingDocument || deletingKnowledgeBase" @click="switchView('chunks')">分块详情</button>
-      </nav>
 
       <div v-if="notice" class="notice" :class="{ danger: hasError }" role="status">{{ notice }}</div>
 
-      <div v-show="activeView === 'search'" class="knowledge-layout">
-        <section class="workspace-card search-workspace">
+      <Workspace v-if="!['chunks','search','import'].includes(activeView)" :view="activeView" :base="selectedKnowledgeBaseId"
+        :tenancy="tenancy" :admin="tenancy && canDelete" :writable="canWrite" :refresh="refreshKey+accountVersion"
+        @go="switchView" @select="openDoc" @accounts="$emit('accounts')"/>
+      <div v-show="['search','import'].includes(activeView)" class="knowledge-layout">
+        <section v-show="activeView==='search'" class="workspace-card search-workspace">
           <div class="card-heading">
-            <h2>检索知识</h2>
-            <code>POST /search</code>
+            <h2><Glyph name="search"/>检索知识</h2>
+            <span class="dual-mode">向量检索 + BM25</span>
           </div>
           <form class="search-line" @submit.prevent="searchKnowledge">
-            <input v-model="searchQuery" aria-label="检索关键词" placeholder="例如：登录失败 401" />
-            <input v-model.number="topK" aria-label="每路返回条数" type="number" min="1" max="100" class="top-k" />
-            <button :disabled="busy || deletingKnowledgeBase || !selectedKnowledgeBaseId || !searchQuery.trim() || !validTopK">搜索</button>
+            <input v-model="searchQuery" aria-label="检索关键词" placeholder="输入问题或关键词，例如「如何申请退款」" />
+            <div class="limit"><span>每路条数</span><input v-model.number="topK" aria-label="每路返回条数" type="number" min="1" max="100" class="top-k" /></div>
+            <button :disabled="busy || deletingKnowledgeBase || !selectedKnowledgeBaseId || !searchQuery.trim() || !validTopK"><Glyph name="search"/>搜索</button>
           </form>
 
+          <div v-if="hasSearched" class="match-info">两路共同命中 {{ overlap.size }} 个片段 · 分数仅在各自检索方式内比较</div>
           <div v-if="hasSearched" class="retrieval-results">
             <section v-for="group in resultGroups" :key="group.label" class="retrieval-group">
               <div class="card-heading">
@@ -55,8 +56,9 @@
                 <article v-for="item in group.items" :key="item.chunk_id" class="result-item">
                   <span class="result-number">{{ String(item.rank).padStart(2, '0') }}</span>
                   <div>
-                    <div class="result-title"><strong>{{ item.title }}</strong><small>score {{ item.score }}</small></div>
+                    <div class="result-title"><strong>{{ item.title }}</strong><small>得分 {{ item.score }}</small></div>
                     <div class="result-meta">
+                      <span v-if="overlap.has(item.chunk_id)" class="status-badge ok">双路命中</span>
                       <span class="status-badge" :class="contextStatusClass(item.context_status)">{{ contextStatusLabel(item.context_status) }}</span>
                       <span v-if="item.heading_path && item.heading_path.length" class="heading-path">{{ item.heading_path.join(' › ') }}</span>
                       <span v-if="item.page_numbers && item.page_numbers.length" class="meta-chip">页码 {{ item.page_numbers.join(', ') }}</span>
@@ -69,7 +71,7 @@
                       <span class="section-label">上下文增强</span>
                       <p>{{ item.context_text }}</p>
                     </div>
-                    <p>{{ item.content }}</p>
+                    <p><template v-for="(part,i) in highlighted(item.content)" :key="i"><mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></p>
                     <p v-if="failureSummary(item)" class="fallback-note">{{ failureSummary(item) }}</p>
                     <div v-if="item.parent_id" class="parent-lookup">
                       <button class="mini-button" type="button" :disabled="Boolean(searchParentLoading[item.parent_id])" @click="toggleParent(item)">
@@ -100,11 +102,12 @@
               <div v-else class="workspace-empty">本路没有召回结果</div>
             </section>
           </div>
-          <div v-else class="workspace-empty">输入检索词，查看两路召回排名。</div>
+          
         </section>
 
-        <KnowledgeImport v-for="base in visitedKnowledgeBases" :key="base.id"
-          v-show="base.id === selectedKnowledgeBaseId" :knowledge-base-id="base.id" :blocked="deletingKnowledgeBase"
+        <p class="workspace-empty" v-if="activeView==='import' && !selectedKnowledgeBaseId">请先新建或选择知识库。</p>
+        <KnowledgeImport :tenancy="tenancy" v-for="base in (canWrite ? visitedKnowledgeBases : [])" :key="base.id"
+          v-show="activeView==='import' && base.id === selectedKnowledgeBaseId"  :knowledge-base-id="base.id" :blocked="deletingKnowledgeBase"
           @busy="importingKnowledge = $event" @imported="handleImported" />
       </div>
 
@@ -123,14 +126,17 @@
               </select>
             </div>
             <button class="quiet-button" type="button" :disabled="loadingDocuments || updatingDocument || deletingDocument || deletingKnowledgeBase" @click="refreshDocuments">{{ loadingDocuments ? '刷新中…' : '刷新文档' }}</button>
+            <SharingPanel v-if="tenancy && mayEdit && activeDocument" :key="'acl-' + selectedDocumentId" :doc-id="selectedDocumentId" :title="activeDocument.title" />
           </div>
-          <p v-if="!loadingDocuments && !documents.length" class="workspace-empty">还没有文档，请先在「检索与导入」中添加或上传。</p>
-          <DocumentUpdate v-if="documents.length" :key="selectedDocumentId" :document="activeDocument"
+          <p v-if="!loadingDocuments && !documents.length" class="workspace-empty">{{ canWrite ? '还没有文档，请先在「检索与导入」中添加或上传。' : '暂无可查看的文档。' }}</p>
+          <div v-if="mayEdit && documents.length" class="version-controls">
+          <DocumentUpdate :key="selectedDocumentId" :document="activeDocument"
             :loading="loadingChunks || loadingDocuments || Boolean(documentError) || deletingDocument || deletingKnowledgeBase"
             @busy="updatingDocument = $event" @updated="handleDocumentUpdated" @reload="refreshDocuments" />
-          <DocumentDelete v-if="documents.length" :key="'delete-' + selectedDocumentId" :document="activeDocument"
+          <DocumentDelete :key="'delete-' + selectedDocumentId" :document="activeDocument"
             :loading="loadingChunks || loadingDocuments || updatingDocument || deletingKnowledgeBase"
             @busy="deletingDocument = $event" @deleted="handleDocumentDeleted" />
+          </div>
         </section>
 
         <template v-if="documents.length">
@@ -198,6 +204,11 @@
 </template>
 
 <script setup>
+import Workspace from './components/Workspace.vue'
+defineEmits(['accounts'])
+const props = defineProps({ accountVersion:Number, canWrite: Boolean, canDelete: Boolean, tenancy: Boolean })
+import SharingPanel from './components/SharingPanel.vue'
+import { accessRequest } from './lib/knowledge'
 import { computed, onMounted, ref } from 'vue'
 import {
   requestChunk,
@@ -228,7 +239,34 @@ const knowledgeCount = ref('-')
 const busy = ref(false)
 const notice = ref('')
 const hasError = ref(false)
-const activeView = ref('search')
+const activeView = ref('overview')
+const refreshKey = ref(0)
+const menu = computed(()=>[
+  {key:'overview',title:'数据概览',icon:'grid',group:'工作空间'},
+  {key:'documents',title:'文档管理',icon:'book'},
+  ...(props.canWrite?[{key:'import',title:'知识导入',icon:'upload'}]:[]),
+  {key:'chunks',title:'分块详情',icon:'layers'},
+  {key:'search',title:'双路检索',icon:'search',group:'检索中心'},
+  ...(props.tenancy && props.canDelete?[
+    {key:'indexes',title:'索引状态',icon:'sync'},
+    {key:'permissions',title:'权限管理',icon:'shield',group:'系统管理'},
+    {key:'activity',title:'操作日志',icon:'edit'}]:[])
+])
+function openDoc(id){
+  if(loadingDocuments.value || updatingDocument.value || deletingDocument.value || deletingKnowledgeBase.value)return
+  selectedDocumentId.value=id
+  switchView('chunks')
+}
+const searched=ref('')
+const overlap=computed(()=>{
+  const ids=new Set(vectorResults.value.map(v=>v.chunk_id))
+  return new Set(bm25Results.value.filter(b=>ids.has(b.chunk_id)).map(b=>b.chunk_id))
+})
+function highlighted(value){
+  const text=value||'', token=searched.value
+  if(!token)return [{text}]
+  return text.split(token).flatMap((v,i)=>i?[{hit:true,text:token},{text:v}]:[{text:v}])
+}
 const currentKnowledgeBase = ref(null)
 const selectedKnowledgeBaseId = computed(() => currentKnowledgeBase.value?.id || '')
 const loadingStats = ref(false)
@@ -266,6 +304,8 @@ const scopeBusy = computed(() => busy.value || loadingStats.value || loadingDocu
 const selectedDocument = computed(() =>
   documents.value.find((doc) => doc.id === selectedDocumentId.value) || null
 )
+const managedId = ref('')
+const mayEdit = computed(() => props.canWrite && (!props.tenancy || props.canDelete || managedId.value === selectedDocumentId.value))
 const activeDocument = computed(() => documentDetail.value || selectedDocument.value || null)
 const childChunks = computed(() => chunks.value.filter((chunk) => chunk.chunk_type === 'child'))
 const parentChunks = computed(() =>
@@ -394,7 +434,8 @@ function switchView(view) {
   if (activeView.value === view) return
   activeView.value = view
   showNotice('')
-  if (view === 'chunks') loadDocuments()
+  if(view==='chunks') loadDocuments()
+  window.scrollTo(0,0)
 }
 
 async function loadStats() {
@@ -424,6 +465,7 @@ async function loadContextConfig() {
 }
 
 async function refreshCurrent() {
+  refreshKey.value++
   await loadStats()
   if (activeView.value === 'chunks') await loadDocuments()
 }
@@ -479,6 +521,12 @@ async function loadDocument(documentId) {
     ])
     if (seq !== documentLoadSeq || baseId !== selectedKnowledgeBaseId.value) return
     documentDetail.value = detail
+    if (props.tenancy && props.canWrite && !props.canDelete) {
+      managedId.value = ''
+      accessRequest('documents/' + documentId).then(() => {
+        if (seq === documentLoadSeq && selectedDocumentId.value === documentId) managedId.value = documentId
+      }).catch(() => {})
+    }
     chunks.value = rows
     connected.value = true
   } catch (error) {
@@ -520,8 +568,11 @@ async function searchKnowledge() {
   busy.value = true
   showNotice('检索中…')
   try {
-    const data = await requestSearch(searchQuery.value.trim(), topK.value, baseId)
+    const query=searchQuery.value.trim()
+    hasSearched.value=false
+    const data = await requestSearch(query, topK.value, baseId)
     if (baseId !== selectedKnowledgeBaseId.value) return
+    searched.value=query
     vectorResults.value = data.vector_results
     bm25Results.value = data.bm25_results
     hasSearched.value = true
@@ -553,6 +604,7 @@ async function handleDocumentUpdated() {
 function handleImported(data) {
   if (data.knowledge_base_id !== selectedKnowledgeBaseId.value) return
   knowledgeCount.value = data.total_chunks
+  refreshKey.value++
   connected.value = true
   if (activeView.value === 'chunks') loadDocuments()
 }

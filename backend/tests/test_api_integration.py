@@ -39,6 +39,69 @@ class ApiIntegrationTests(unittest.TestCase):
         with psycopg.connect(cls.admin_dsn, autocommit=True) as conn:
             conn.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(cls.database_name)))
 
+    def test_xlsx_upload_and_edit_base(self):
+        from io import BytesIO
+        from openpyxl import Workbook
+        client = self.client
+        base = client.post("/knowledge/bases", json={"name": "设备库"}).json()
+        kb = base["id"]
+        params = {"knowledge_base_id": kb}
+        book = Workbook()
+        book.active.title = "型号"
+        book.active.append(["产品", "编号", "库存"])
+        book.active.append(["RTX-4090", "0012", 0])
+        book.create_sheet("空表")
+        book.create_sheet("售后").append(["SERVICE123"])
+        hidden = book.create_sheet("内部")
+        hidden.append(["SECRET123"])
+        hidden.sheet_state = "hidden"
+        stream = BytesIO()
+        book.save(stream)
+        result = client.post("/knowledge/upload", params=params, files={"file": ("产品.xlsx", stream.getvalue())})
+        self.assertEqual(result.status_code, 200, result.text)
+        doc = "/knowledge/documents/" + result.json()["document_ids"][0]
+        data = client.get(doc).json()
+        self.assertEqual(data["file_type"], "xlsx")
+        self.assertEqual([b["content"] for b in data["parsed_content"]["blocks"] if b["type"] == "heading"],
+                         ["型号", "售后"])
+        self.assertIn("0012", data["content"])
+        self.assertNotIn("SECRET123", str(data))
+        before = client.get(doc + "/chunks").json()
+        self.assertIn("SERVICE123", str(before))
+        path = "/knowledge/bases/" + kb
+        current = next(x for x in client.get("/knowledge/bases").json() if x["id"] == kb)
+        stamp = {"expected_updated_at": current["updated_at"]}
+        body = {"name": " 新设备库 ", "description": " 售后政策 "}
+        self.assertEqual(client.put(path, params=stamp, json={"name":" "}).status_code, 422)
+        self.assertEqual(client.put(path, params=stamp, json={"name":"默认知识库"}).status_code, 409)
+        edited = client.put(path, params=stamp, json=body).json()
+        self.assertEqual((edited["id"], edited["name"], edited["description"]), (kb, "新设备库", "售后政策"))
+        self.assertEqual(client.put(path, params=stamp, json=body).status_code, 409)
+        self.assertEqual(client.get(doc + "/chunks").json(), before)
+        hits = client.post("/search", params=dict(params, query="SERVICE123")).json()
+        self.assertTrue(hits["bm25_results"], [(r["chunk_type"], r["content"]) for r in before])
+        self.assertTrue(hits["vector_results"])
+        book["售后"]["A1"] = "NEW456"
+        replacement = BytesIO()
+        book.save(replacement)
+        changed = client.put(doc + "/file", params={"expected_version": 1},
+                             files={"file": ("更新.XLSX", replacement.getvalue())})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        current_doc = client.get(doc).json()
+        self.assertIn("NEW456", current_doc["content"])
+        self.assertNotIn("SERVICE123", current_doc["content"])
+        for raw in (b"broken", self.empty_xlsx()):
+            rejected = client.post("/knowledge/upload", params=params, files={"file": ("空.xlsx", raw)})
+            self.assertEqual(rejected.status_code, 422, rejected.text)
+
+    @staticmethod
+    def empty_xlsx():
+        from io import BytesIO
+        from openpyxl import Workbook
+        buf = BytesIO()
+        Workbook().save(buf)
+        return buf.getvalue()
+
     def test_contextual_index_cache_and_fallback(self):
         client = self.client
         ctx = app.state.knowledge_base.contextualizer

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 410" fill="none">
+<defs>
+ <linearGradient id="a" x2="1" y2=".6"><stop stop-color="#77d2ff"/><stop offset=".48" stop-color="#4388ff"/><stop offset="1" stop-color="#284dec"/></linearGradient>
+ <linearGradient id="b" x2="1" y2="0"><stop stop-color="#5997ff"/><stop offset=".49" stop-color="#356dec"/><stop offset=".52" stop-color="#1746d5"/><stop offset="1" stop-color="#558cff"/></linearGradient>
+ <linearGradient id="c" x2=".9" y2="1"><stop stop-color="white"/><stop offset="1" stop-color="#a1d4ff"/></linearGradient>
+ <filter id="s" x="-70%" y="-70%" width="240%" height="260%"><feDropShadow dx="0" dy="14" stdDeviation="13" flood-color="#204fb9" flood-opacity=".22"/></filter>
+ <path id="tile" d="M165 164Q150 155 165 146L291 75Q310 64 329 75L455 146Q470 155 455 164L329 236Q310 247 291 236Z"/>
+ <g id="layer"><use href="#tile" y="13" fill="url(#b)"/><use href="#tile" fill="url(#c)" stroke="#fff" stroke-width="2"/></g>
+ <g id="card" filter="url(#s)"><rect width="72" height="80" rx="16" fill="white" stroke="#b6d7ff"/></g>
+</defs>
+<g stroke="#7ca9fc" stroke-width="1.6" stroke-dasharray="5 5"><path d="M92 112v78l130 75M501 88v80l-97 55M541 254l-84 50-104-60M112 325l94-51"/></g>
+<g fill="#3375ff" stroke="#fff" stroke-width="3"><circle cx="92" cy="190" r="6"/><circle cx="501" cy="168" r="6"/><circle cx="457" cy="304" r="6"/><circle cx="206" cy="274" r="6"/></g>
+<g filter="url(#s)"><use href="#layer" y="94"/><use href="#layer" y="47"/><use href="#tile" y="14" fill="url(#b)"/><use href="#tile" fill="url(#a)" stroke="white" stroke-width="2"/></g>
+<g stroke="#fff" stroke-width="3" stroke-linecap="round"><path d="M241 226l22 12m9 5 5 3M241 273l22 12m9 5 5 3"/></g>
+<g transform="translate(310 151) scale(1 .58) rotate(45)" fill="white"><rect x="-48" y="-48" width="42" height="42" rx="9"/><rect x="6" y="-48" width="42" height="42" rx="9" opacity=".55"/><rect x="-48" y="6" width="42" height="42" rx="9" opacity=".76"/><rect x="6" y="6" width="42" height="42" rx="9"/></g>
+<g transform="translate(47 66) rotate(-10 36 40)"><use href="#card"/><path d="M19 18h23l12 12v32H19z" fill="#537ff8"/><path d="M42 18v13h12" fill="#bcdcff"/><path stroke="white" stroke-width="3" d="M26 39h20m-20 9h14"/></g>
+<g transform="translate(465 20) rotate(11 36 40)"><use href="#card"/><circle cx="32" cy="36" r="17" stroke="#3b83fa" stroke-width="6"/><path d="M45 49l12 12" stroke="#3b83fa" stroke-width="7" stroke-linecap="round"/></g>
+<g transform="translate(498 210) rotate(10 36 40)"><use href="#card"/><g stroke="#15bba4" stroke-width="8" stroke-linecap="round"><path d="M22 53V42m14 11V25m14 28V34"/></g></g>
+<g transform="translate(76 279) rotate(-9 36 40) scale(.93)"><use href="#card"/><path d="M36 17 16 24v14q0 16 20 26 20-10 20-26V24Z" fill="#7869ee"/><path d="M26 39l7 7 12-14" stroke="white" stroke-width="4"/></g>
+</svg>

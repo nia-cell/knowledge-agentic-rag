@@ -1,6 +1,10 @@
 # 知识库接口约定（三级模型）
 
+[企业隔离与文档授权扩展接口](企业隔离与文档权限.md)
+
 根地址 http://localhost:8010，Swagger 为 /docs。
+
+启用 JWT 后业务接口需要 Authorization: Bearer <access_token>，登录和角色规则见[登录与角色权限](登录与角色权限.md)。
 
 ## 数据结构
 
@@ -14,12 +18,19 @@ knowledge_bases → documents → chunks。每一级使用 UUID。chunks.parent_
 |---|---|
 | GET /knowledge/bases | 列出知识库、文档数与分块数 |
 | POST /knowledge/bases | 创建知识库，JSON body: {"name": "产品知识库", "description": ""} |
+| PUT /knowledge/bases/{knowledge_base_id}?expected_updated_at=... | 修改名称及描述，返回更新后的知识库基本信息 |
 | GET /knowledge/bases/{knowledge_base_id}/documents | 查看知识库下所有文档 |
 | GET /knowledge/documents/{document_id} | 查看文档状态与结构化解析结果 |
 | GET /knowledge/documents/{document_id}/chunks | 查看文档下所有片段 |
 | GET /knowledge/chunks/{chunk_id} | 根据片段 UUID 获取文本及来源，可用于父块回填 |
 | GET /knowledge/stats?knowledge_base_id=... | 获取指定知识库分块数，省略 ID 时使用默认库 |
 | GET /health | 服务状态 |
+
+## PUT /knowledge/bases/{knowledge_base_id}
+
+从 GET /knowledge/bases 获取目标库的 updated_at，原值经 URL 编码后传给查询参数 expected_updated_at。请求体示例为 {"name":"产品资料","description":"规格和售后政策"}。名称去除首尾空白后为 1 至 100 个字符，描述传空字符串或省略时清空。
+
+成功返回 id、name、description、created_at、updated_at。库不存在返回 404，重名或编辑期间数据变化返回 409，参数不合法返回 422。发生版本冲突时先重新读取知识库信息。修改不触发分块和索引重建。
 
 ## POST /knowledge/add
 
@@ -37,7 +48,9 @@ knowledge_bases → documents → chunks。每一级使用 UUID。chunks.parent_
 
 ## POST /knowledge/upload
 
-可选 query 参数 knowledge_base_id，multipart/form-data 字段 file。支持 PDF（含扫描件）、DOCX、PPTX、Markdown、HTML 网页文件、UTF-8 TXT、JSON 文档数组，最大 10 MiB。返回入库统计、filename、document_ids、status。相同知识库内重复上传同名同字节文件返回已有文档 ID。失败时查询文档列表可查看 failed 与 error_message，重新上传可重试。
+Excel 文件支持 .xlsx 上传及指定文档的文件更新。工作簿按一篇文档入库，工作表名进入标题块，多行数据区保留为表格，单行区域按文本处理。跳过空白及隐藏工作表，不将工作表编号当成页码。公式使用已保存的计算结果。损坏或无可读数据的工作簿返回 422。
+
+可选 query 参数 knowledge_base_id，multipart/form-data 字段 file。支持 PDF（含扫描件）、DOCX、PPTX、XLSX、Markdown、HTML 网页文件、UTF-8 TXT、JSON 文档数组，最大 10 MiB。返回入库统计、filename、document_ids、status。相同知识库内重复上传同名同字节文件返回已有文档 ID。失败时查询文档列表可查看 failed 与 error_message，重新上传可重试。
 
 文档详情接口返回 content（完整 Markdown/文本）、parsed_content（title、file_type、content、blocks）、file_path。结构化块包含 type、content、level、page_numbers；无可靠页码使用空数组。PDF 与 PPTX 分块有可确认页码时保存 page_number。旧文档的 parsed_content 可能为 null。
 
@@ -159,7 +172,7 @@ updated=false、reason=unchanged 表示相同内容跳过，不调用增强或�
 9. 文件更新可先用 POST /knowledge/upload 上传 TXT，再用 PUT /knowledge/documents/{document_id}/file 上传新版 TXT。相同字节跳过，不同字节递增版本。
 10. 用更新文件接口上传编码错误的 TXT 或非法 JSON，确认 422 后旧 version、hash、正文和片段仍保持原值。
 
-新版本在解析、增强、向量及 BM25 准备完成后才写入。数据库内片段替换、文档内容、hash 和版本在同一事务提交。
+新版本在解析、增强、向量及 BM25 增量准备完成后才提交。数据库内片段替换、文档内容、hash、文档版本和知识库 BM25 版本在同一事务提交。
 检索共享锁保护当前单进程服务的 BM25 切换。更新准备阶段旧版本继续可检索。
 DeepSeek 增强失败沿用标准文本兜底，向量化或写入失败才会阻止整次内容更新。
 新文件使用独立路径写入，失败时清理该次文件。成功后旧文件暂时保留，但没有历史版本查询和回滚接口。
@@ -176,7 +189,7 @@ DELETE /knowledge/documents/{document_id} 永久删除指定文档，query 参�
 成功响应包含 deleted=true、deleted_parent_chunks、deleted_child_chunks、deleted_cache_entries 和 file_cleanup。
 不存在或已删除返回 404，版本过期或文档正在处理返回 409。
 父子分块、PGVector 向量和 PostgreSQL context_cache 由外键级联在同一事务删除。
-提交前准备删除后的 BM25，提交成功再切换内存索引；提交失败仍可检索旧数据。
+提交成功后按文档 ID 移除 BM25 倒排记录。提交失败仍可检索旧数据。若提交后缓存更新失败，下一次检索先根据已提交的数据恢复索引。
 该索引切换沿用当前单进程服务模式，多进程独立内存索引同步不属于本次实现。
 
 数据库提交后尝试删除 uploads 目录内未被其他文档引用的当前源文件和该文档专属的留存版本文件。
@@ -215,3 +228,16 @@ file_cleanup 记录源文件和库目录清理情况，共享文件保留，失�
 删除默认库后，Swagger 里默认 knowledge_base_id 将指向不存在的库，请填写实际库 ID。
 删空所有知识库后重启仍为空，可以 POST /knowledge/bases 重新创建。
 GET /health 的 total_chunks 现为所有知识库的子块总数，与选中库无关。删除默认库或删空后仍可正常健康检查。
+
+## 工作台只读扩展
+
+双库 JWT 企业模式下，沿用 Bearer 登录令牌。以下路径为 8010 后端路径，5175 同源转发时加 /api。原有业务接口及返回格式不变。
+
+| GET 路径 | 可用角色 | 返回内容 |
+| --- | --- | --- |
+| /access/bases/{knowledge_base_id}/visibility | 本企业已登录用户 | 当前账号可见文档 ID 到 visibility、manage 的映射，不披露其他成员名单 |
+| /access/bases/{knowledge_base_id}/indexes | 企业管理员 | 当前库已发布版本、业务和检索子块数、维度和模型匹配向量数、HNSW 就绪状态、BM25 进程缓存、未完成任务 |
+| /access/activity | 企业管理员 | 本企业最近 200 条操作和授权记录，时间、账号、对象、结果 |
+| /access/progress/{job} | 可上传用户 | 仅限同一企业、同一用户的活动任务。stage 为 0 至 4，依次为上传、解析、分块、向量化、入库。任务不存在或已结束时返回 null |
+
+上传可选携带 X-Upload-ID 请求头，每份文件使用独立 UUID。阶段查询只适用于当前单进程部署，最终结果以原上传响应为准。操作日志从部署后开始记录，保留原有授权事件。业务事件在响应阶段单独写入，日志写入故障不会回滚业务，不能用于保证完整性的合规审计。索引同步标记是批次和数量核查，逐条检查仍用双库对账命令。

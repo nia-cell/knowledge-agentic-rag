@@ -17,6 +17,23 @@ class EmbeddingError(RuntimeError):
     """嵌入模型调用失败。"""
 
 
+class LocalMiniLM:
+    """Explicit compatibility mode for stores built with Chroma's default encoder."""
+    model = "all-MiniLM-L6-v2"
+    dimension = 384
+    batch_size = 32
+    api_key = None
+
+    def __init__(self):
+        from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+        self.encoder = DefaultEmbeddingFunction()
+
+    def __call__(self, texts):
+        if not texts:
+            return []
+        return [row.tolist() for row in self.encoder(texts)]
+
+
 class DashScopeEmbeddingFunction:
     """按 OpenAI embeddings 协议调用百炼，返回与输入顺序一致的向量列表。"""
 

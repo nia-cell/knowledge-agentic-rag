@@ -81,3 +81,15 @@ CREATE INDEX IF NOT EXISTS documents_content_hash_idx ON documents(knowledge_bas
 CREATE TABLE IF NOT EXISTS service_initializations (
     name TEXT PRIMARY KEY
 );
+
+CREATE TABLE IF NOT EXISTS bm25_versions (
+    knowledge_base_id UUID PRIMARY KEY REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+    version BIGINT NOT NULL
+);
+
+ALTER TABLE bm25_versions ADD COLUMN IF NOT EXISTS tail_document UUID;
+CREATE TABLE IF NOT EXISTS bm25_snapshots (
+    chunk_id UUID PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+    signature TEXT NOT NULL,
+    counts JSONB NOT NULL
+);

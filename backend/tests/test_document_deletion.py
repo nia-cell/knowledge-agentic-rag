@@ -147,3 +147,35 @@ class DocumentDeletionTests(unittest.TestCase):
         self.assertGreater(result.json()["file_cleanup"]["failed"], 0)
         self.assertEqual(self.client.get(f"/knowledge/documents/{did}").status_code, 404)
         self.assertTrue(source.is_file())
+
+    def test_bm25_incremental_paths_and_recovery(self):
+        kb = UUID(self.kb)
+        db = self.service.db
+        index = self.service._bm25_indexes[kb]
+        with patch.object(db, "retrieval_rows", wraps=db.retrieval_rows) as reads:
+            first = self.add()
+            second = self.upload("hardware.txt", b"RTX-4090")[0]
+            self.service.reindex_document(UUID(second), contextual=False)
+            self.assertEqual(self.put(first).status_code, 200)
+            self.assertEqual(self.delete(second).status_code, 200)
+            self.assertEqual([list(map(str, c.args[1])) for c in reads.call_args_list],
+                             [[first], [second], [second], [first], [second]])
+        self.assertIs(self.service._bm25_indexes[kb], index)
+        self.assertEqual(index.version, 5)
+        self.assertFalse(self.service.search("ABC123", kb_id=kb)["bm25_results"])
+        self.assertTrue(self.service.search("XYZ789", kb_id=kb)["bm25_results"])
+        with patch.object(index, "publish", side_effect=RuntimeError("publication failed")):
+            with self.assertLogs("knowledge.knowledge_base", level="ERROR"):
+                self.add("RECOVER009", "recovery")
+        self.assertNotIn(kb, self.service._bm25_indexes)
+        with patch.object(db, "retrieval_rows", side_effect=RuntimeError("rebuild failed")):
+            with self.assertRaises(RuntimeError):
+                self.service.search("RECOVER009", kb_id=kb)
+        self.assertNotIn(kb, self.service._bm25_indexes)
+        self.assertTrue(self.service.search("RECOVER009", kb_id=kb)["bm25_results"])
+        restored = self.service._bm25_indexes[kb]
+        self.assertEqual(restored.version, 6)
+        restored.version -= 1
+        self.service.search("RECOVER009", kb_id=kb)
+        self.assertIsNot(restored, self.service._bm25_indexes[kb])
+        self.assertEqual(self.service._bm25_indexes[kb].version, 6)

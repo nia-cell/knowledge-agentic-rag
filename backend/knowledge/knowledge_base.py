@@ -10,7 +10,8 @@ from typing import Any, Dict, List
 from uuid import UUID, uuid4, uuid5
 
 from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
-from rank_bm25 import BM25Okapi
+from contextlib import contextmanager, nullcontext
+from collections import Counter
 from tokenizers import Tokenizer
 from functools import cached_property
 
@@ -20,9 +21,12 @@ from ingestion.models import ParsedDocument
 from ingestion.chunker import ParentChildChunker, CHUNKING_VERSION
 from ingestion.terminology import Terminology
 
+from .bm25 import BM25Index
+from .progress import stage
 from .database import Database, DEFAULT_KB_ID, vector_literal, DocumentConflict
 from .embedding import DashScopeEmbeddingFunction
 from .migration import migrate_legacy
+from .tenancy import current as tenant_scope
 
 logger = logging.getLogger(__name__)
 
@@ -31,28 +35,82 @@ class KnowledgeBase:
     # 旧 ChromaDB 遗留向量由该模型生成，迁移后按新模型重算。
     LEGACY_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
-    def __init__(self, database_url: str, legacy_chroma_path: str):
-        self.db = Database(database_url)
-        self.db.initialize()
-        self.db.backfill_document_hashes()
-        self._embedding_function = DashScopeEmbeddingFunction()
-        self.EMBEDDING_MODEL = self._embedding_function.model
-        self.EMBEDDING_DIMENSION = self._embedding_function.dimension
+    def __init__(self, database_url: str, legacy_chroma_path: str, *, maintenance=None):
+        mode = os.getenv("KNOWLEDGE_DB_MODE", "single")
+        if mode not in ("single", "dual"):
+            raise ValueError("KNOWLEDGE_DB_MODE must be single or dual")
+        self.dual = mode == "dual"
+        if self.dual:
+            from .index_sync import DualDatabase
+            self.db = DualDatabase(database_url)
+        else:
+            self.db = Database(database_url)
+        if maintenance != "check":
+            self.db.initialize()
+        if not self.dual:
+            self.db.backfill_document_hashes()
+        if maintenance in ("migrate", "check"):
+            from .embedding import DEFAULT_EMBEDDING_DIMENSION, DEFAULT_EMBEDDING_MODEL
+            self.EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+            self.EMBEDDING_DIMENSION = int(os.getenv("EMBEDDING_DIMENSION", DEFAULT_EMBEDDING_DIMENSION))
+        elif self.dual and os.getenv("EMBEDDING_PROVIDER") == "local-minilm":
+            from .embedding import LocalMiniLM
+            if (os.getenv("EMBEDDING_MODEL") != LocalMiniLM.model or
+                    os.getenv("EMBEDDING_DIMENSION") != str(LocalMiniLM.dimension)):
+                raise ValueError("本地旧库模式需要 all-MiniLM-L6-v2 和 384 维")
+            with self.db.connect() as pg:
+                if pg.execute("""SELECT 1 FROM kb_index.search_chunks WHERE valid_to IS NULL
+                        AND (embedding_model IS DISTINCT FROM %s OR vector_dims(embedding) IS DISTINCT FROM %s)
+                        LIMIT 1""", (LocalMiniLM.model, LocalMiniLM.dimension)).fetchone():
+                    raise ValueError("已有其他模型的检索数据，禁止自动降级")
+            self._embedding_function = LocalMiniLM()
+            self.EMBEDDING_MODEL = LocalMiniLM.model
+            self.EMBEDDING_DIMENSION = LocalMiniLM.dimension
+        else:
+            self._embedding_function = DashScopeEmbeddingFunction()
+            self.EMBEDDING_MODEL = self._embedding_function.model
+            self.EMBEDDING_DIMENSION = self._embedding_function.dimension
         # 本地模型只用于沿用现有切片策略的 token 计数，不再用于生成向量。
-        self._tokenizer_function = DefaultEmbeddingFunction()
+        if not maintenance:
+            self._tokenizer_function = DefaultEmbeddingFunction()
         self._lock = threading.RLock()
         self._upload_lock = threading.Lock()
         self.document_loader = DocumentLoader()
         self.terminology = Terminology()
+        import jieba
+        # Equal-length terms can have different iteration orders in separate workers.
+        # Canonicalize only the dual-store checksum, leaving tokenization untouched.
+        terms = self.terminology.terms
+        if self.dual:
+            terms = sorted(terms, key=lambda term: (-len(term), term))
+        self._tokenizer_key = json.dumps(["terms-v1", jieba.__version__, terms],
+                                         ensure_ascii=False).encode()
+        self._bm25_indexes = {}
+        if maintenance:
+            return
         self.contextualizer = Contextualizer(self.db, self.token_count)
         self.upload_dir = Path(os.getenv("UPLOAD_DIRECTORY", str(Path(legacy_chroma_path).parent / "uploads")))
         self.upload_dir.mkdir(parents=True, exist_ok=True)
+        if self.dual:
+            from .dual_admin import bootstrap
+            bootstrap(self, legacy_chroma_path)
+        else:
+            self._init_single(legacy_chroma_path)
+        for kb in self.db.list_knowledge_bases():
+            self._rebuild_bm25_index(kb["id"])
+        try:
+            self._reembed_stale_chunks()
+        except Exception:
+            logger.exception(
+                "旧子块向量重算失败，现有向量保持不变；修复后可调用 POST /knowledge/reindex-embeddings"
+            )
+
+    def _init_single(self, legacy_chroma_path):
         # 单进程服务重启时，之前未完成的上传可以重新提交。
         with self.db.connect() as conn:
             conn.execute("""UPDATE documents SET status = 'failed',
                          error_message = '服务中断，请重新上传文件', updated_at = now()
                          WHERE status IN ('pending', 'parsing', 'indexing')""")
-        self._bm25_indexes = {}
         # 独立初始化标记与默认库同事务提交，默认库被删除后不会再次生成。
         with self.db.connect() as conn:
             first_boot = conn.execute("""INSERT INTO service_initializations(name)
@@ -68,18 +126,10 @@ class KnowledgeBase:
                 if not migrated:
                     self._insert_documents(conn, DEFAULT_KB_ID, self._default_documents())
                 logger.info("默认知识库初始化完成")
-        for kb in self.db.list_knowledge_bases():
-            self._rebuild_bm25_index(kb["id"])
-        try:
-            self._reembed_stale_chunks()
-        except Exception:
-            logger.exception(
-                "旧子块向量重算失败，现有向量保持不变；修复后可调用 POST /knowledge/reindex-embeddings"
-            )
-
     def _insert_documents(self, conn, kb_id, documents, prepared=None):
         added = 0
-        self.db.require_knowledge_base(conn, kb_id)
+        if not self.dual:
+            self.db.require_knowledge_base(conn, kb_id)
         for doc in documents:
             title = doc["title"]
             content = doc["content"]
@@ -91,7 +141,7 @@ class KnowledgeBase:
             document_id = uuid5(kb_id, identity)
             if prepared is not None:
                 document_id = doc["_document_id"]
-            elif conn.execute("SELECT id FROM documents WHERE id = %s", (document_id,)).fetchone():
+            elif not self.dual and conn.execute("SELECT id FROM documents WHERE id = %s", (document_id,)).fetchone():
                 continue
             if prepared is None:  # 内置示例不调用外部模型
                 parsed = self.document_loader.from_text(title, content, file_type)
@@ -104,13 +154,16 @@ class KnowledgeBase:
                  "parsed_content": parsed.model_dump()},
                 records,
             )
-            conn.execute("UPDATE documents SET chunking_version = %s WHERE id = %s", (CHUNKING_VERSION, document_id))
+            if self.dual:
+                conn.changes[document_id][0]["chunking_version"] = CHUNKING_VERSION
+            else:
+                conn.execute("UPDATE documents SET chunking_version = %s WHERE id = %s", (CHUNKING_VERSION, document_id))
         return added
 
     def add_documents(self, documents, kb_id=DEFAULT_KB_ID, report=None):
         with self._upload_lock:
             pending = {}
-            with self.db.connect() as conn:
+            with self.db.business() as conn:
                 self.db.require_knowledge_base(conn, kb_id)
                 for doc in documents:
                     title, content = doc["title"], doc["content"]
@@ -121,6 +174,9 @@ class KnowledgeBase:
                         AND filename = %s AND content_hash = %s AND status = 'completed'""",
                         (kb_id, identity[1], digest)).fetchone()
                     if duplicate:
+                        if tenant_scope.get():
+                            from .tenancy import document_access
+                            document_access(conn,duplicate["id"])
                         continue
                     occupied = conn.execute("SELECT id FROM documents WHERE id = %s", (did,)).fetchone()
                     did = uuid4() if occupied else did
@@ -129,11 +185,8 @@ class KnowledgeBase:
             for did, doc in pending.items():
                 parsed = self.document_loader.from_text(doc["title"], doc["content"], doc.get("file_type", "text"))
                 prepared[did] = parsed, self._chunk_records(did, parsed)
-            with self._lock:
-                with self.db.connect() as conn:
-                    added = self._insert_documents(conn, kb_id, pending.values(), prepared)
-                self._bm25_indexes.pop(kb_id, None)
-                self._rebuild_bm25_index(kb_id)
+            with self._index_write(kb_id, list(pending)) as conn:
+                added = self._insert_documents(conn, kb_id, pending.values(), prepared)
             if report is not None:
                 report.update(document_ids=list(pending),
                               contextualization=summary([r for _, rows in prepared.values() for r in rows]))
@@ -160,6 +213,7 @@ class KnowledgeBase:
                                   parent_max_tokens=parent_max_tokens)
 
     def _chunk_records(self, document_id, parsed, active=True):
+        stage(2)
         result = self.make_chunker().split(parsed)
         if not result.children:
             raise DocumentParseError("解析结果没有可入库的正文片段")
@@ -178,6 +232,11 @@ class KnowledgeBase:
         children = records[len(result.parents):]
         parents = {r["chunk_id"]: r["content"] for r in records[:len(result.parents)]}
         self.contextualizer.enhance(document_id, parsed, parents, children, active)
+        stage(3)
+        if self.dual:
+            from .dual_admin import embed_changed
+            embed_changed(self, document_id, children)
+            return records
         embeddings = self._embedding_function([r["retrieval_text"] for r in children])
         if len(embeddings) != len(result.children):
             raise RuntimeError("Embedding 返回结果数量与子块数量不一致")
@@ -192,6 +251,9 @@ class KnowledgeBase:
             return self._reembed_stale_chunks()
 
     def _reembed_stale_chunks(self):
+        if self.dual:
+            from .dual_admin import refresh_embeddings
+            return refresh_embeddings(self)
         rows = self.db.chunks_needing_embedding(self.EMBEDDING_MODEL, self.EMBEDDING_DIMENSION)
         if not rows:
             return 0
@@ -250,34 +312,39 @@ class KnowledgeBase:
             document, parsed = self.parsed_document(document_id)
             records = self._chunk_records(document_id, parsed, contextual)
             kb_id = document["knowledge_base_id"]
-            with self._lock:
-                with self.db.connect() as conn:
+            with self._index_write(kb_id, [document_id]) as conn:
+                if self.dual:
+                    self.db.finish_upload(conn, kb_id, document_id, records, previous=document,
+                                          chunking_version=CHUNKING_VERSION, parsed=parsed)
+                else:
                     conn.execute("SELECT id FROM documents WHERE id = %s FOR UPDATE", (document_id,))
                     conn.execute("DELETE FROM chunks WHERE document_id = %s", (document_id,))
                     self.db.finish_upload(conn, kb_id, document_id, records,
                                           chunking_version=CHUNKING_VERSION, parsed=parsed)
-                self._bm25_indexes.pop(kb_id, None)
-                self._rebuild_bm25_index(kb_id)
             return {"document_id": document_id, "status": "completed", "contextualization": summary(records), "chunking_version": CHUNKING_VERSION,
                     "parent_chunks": sum(r["chunk_type"] == "parent" for r in records),
                     "child_chunks": sum(r["chunk_type"] == "child" for r in records),
                     "message": "已根据保存的解析结果重建父子块，片段 ID 可能发生变化"}
+
+    def _file_root(self):
+        scope = tenant_scope.get()
+        return self.upload_dir / scope.tenant if scope else self.upload_dir
 
     def upload_document(self, filename: str, content: bytes, kb_id: UUID = DEFAULT_KB_ID, report=None):
         """持久化原文件，解析、切片、构建向量，并记录整个处理过程。"""
         digest = hashlib.sha256(content).hexdigest()
         file_id = uuid5(kb_id, json.dumps([filename, digest], ensure_ascii=False))
         suffix = Path(filename).suffix.lower()
-        with self._upload_lock:
+        with self._upload_lock, (self.db.upload_guard(kb_id) if self.dual else nullcontext()):
             duplicate = self.db.find_duplicate(kb_id, filename, digest)
             if duplicate:
                 return 0, [duplicate["id"]]
-            with self.db.connect() as conn:
+            with self.db.business() as conn:
                 old = conn.execute("SELECT status, content_hash FROM documents WHERE id = %s", (file_id,)).fetchone()
             if old and old["status"] == "completed":
                 file_id = uuid4()
-            target = self.upload_dir / str(kb_id) / (str(file_id) + suffix)
-            with self.db.connect() as conn:
+            target = self._file_root() / str(kb_id) / (str(file_id) + suffix)
+            with self.db.business() as conn:
                 self.db.require_knowledge_base(conn, kb_id)
 
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -286,14 +353,12 @@ class KnowledgeBase:
             temporary.replace(target)
             started = self.db.start_upload(kb_id, file_id, filename, suffix[1:], target, Path(filename).stem, digest)
             if not started:
-                with self._lock:
-                    self._bm25_indexes.pop(kb_id, None)
-                    self._rebuild_bm25_index(kb_id)
                 return 0, self.db.uploaded_document_ids(kb_id, target)
 
             document_ids = [file_id]
             try:
                 self.db.update_document_status(file_id, "parsing")
+                stage(1)
                 parsed_docs = self.document_loader.parse(filename, content)
                 prepared = []
                 for index, parsed in enumerate(parsed_docs):
@@ -308,13 +373,11 @@ class KnowledgeBase:
                 indexed = [(did, self._chunk_records(did, doc), doc) for did, doc in prepared]
                 if report is not None:
                     report.update(summary([r for _, rows, _ in indexed for r in rows]))
-                with self._lock:
-                    with self.db.connect() as conn:
-                        for document_id, records, parsed in indexed:
-                            self.db.finish_upload(conn, kb_id, document_id, records,
-                                          chunking_version=CHUNKING_VERSION, parsed=parsed)
-                    self._bm25_indexes.pop(kb_id, None)
-                    self._rebuild_bm25_index(kb_id)
+                stage(4)
+                with self._index_write(kb_id, document_ids) as conn:
+                    for document_id, records, parsed in indexed:
+                        self.db.finish_upload(conn, kb_id, document_id, records,
+                                              chunking_version=CHUNKING_VERSION, parsed=parsed)
                 return sum(r["chunk_type"] == "child" for _, records, _ in indexed for r in records), document_ids
             except Exception as exc:
                 logger.exception("文档处理失败: %s", file_id)
@@ -353,29 +416,19 @@ class KnowledgeBase:
             try:
                 if text is None:
                     # 每次尝试使用独立文件路径，更新失败或并发时不会覆盖旧文件。
-                    target = self.upload_dir / str(previous["knowledge_base_id"]) / str(document_id) / (
+                    target = self._file_root() / str(previous["knowledge_base_id"]) / str(document_id) / (
                         str(previous["version"] + 1) + "-" + uuid4().hex + Path(filename).suffix.lower())
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(raw)
-                with self._lock:
-                    others = [row for row in self.db.retrieval_rows(previous["knowledge_base_id"])
-                              if row["document_id"] != document_id]
-                    fields = ("chunk_id", "parent_id", "chunk_type", "content", "context_text", "retrieval_text",
-                              "retrieval_mode", "context_status", "fallback_reason", "context_metadata",
-                              "chunk_index", "page_number", "legacy_chunk_id", "heading_path", "page_numbers",
-                              "protected_terms")
-                    fresh = [{**{key: r.get(key) for key in fields},
-                              "document_id": document_id, "knowledge_base_id": previous["knowledge_base_id"],
-                              "title": parsed.title} for r in records if r["chunk_type"] == "child"]
-                    bm25 = self._build_bm25_index(others + fresh)
-                    with self.db.connect() as conn:
-                        self.db.replace_document(conn, previous, parsed, records, filename, file_type, target,
-                                                 digest, CHUNKING_VERSION)
-                    committed = True
-                    self._bm25_indexes[previous["knowledge_base_id"]] = bm25
+                with self._index_write(previous["knowledge_base_id"], [document_id], append=True) as conn:
+                    self.db.replace_document(conn, previous, parsed, records, filename, file_type, target,
+                                             digest, CHUNKING_VERSION)
+                committed = True
             finally:
                 if target is not None and not committed:
-                    target.unlink(missing_ok=True)
+                    # A lost commit acknowledgement must not remove a published file.
+                    if not self.dual or not self.db.file_is_referenced(target):
+                        target.unlink(missing_ok=True)
             return {"document_id": document_id, "updated": True, "version": previous["version"] + 1,
                     "previous_version": previous["version"], "content_hash": digest,
                     "parent_chunks": sum(r["chunk_type"] == "parent" for r in records),
@@ -384,7 +437,7 @@ class KnowledgeBase:
 
     def _cleanup_deleted_files(self, document):
         root = self.upload_dir.resolve()
-        folder = root / str(document["knowledge_base_id"])
+        folder = self._file_root().resolve() / str(document["knowledge_base_id"])
         candidates = set()
         report = {"removed": 0, "shared": 0, "failed": 0, "outside_uploads": 0}
         try:
@@ -422,19 +475,15 @@ class KnowledgeBase:
             if expected_version is not None and expected_version != previous["version"]:
                 raise DocumentConflict("文档版本已变化，请刷新后再删除")
             kb_id = previous["knowledge_base_id"]
-            with self._lock:
-                remaining = [r for r in self.db.retrieval_rows(kb_id) if r["document_id"] != document_id]
-                index = self._build_bm25_index(remaining)
-                with self.db.connect() as conn:
-                    counts = self.db.delete_document(conn, previous)
-                self._bm25_indexes[kb_id] = index
+            with self._index_write(kb_id, [document_id]) as conn:
+                counts = self.db.delete_document(conn, previous)
             cleanup = self._cleanup_deleted_files(previous)
             return {"document_id": document_id, "knowledge_base_id": kb_id, "deleted": True,
                     **counts, "file_cleanup": cleanup}
 
     def _cleanup_deleted_base_files(self, kb_id, documents):
         root = self.upload_dir.resolve()
-        folder = root / str(kb_id)
+        folder = self._file_root().resolve() / str(kb_id)
         paths = {Path(d["file_path"]) for d in documents if d["file_path"]}
         report = {"removed": 0, "shared": 0, "failed": 0, "outside_uploads": 0}
         scan_folder = False
@@ -473,8 +522,11 @@ class KnowledgeBase:
     def delete_knowledge_base(self, kb_id, expected_updated_at=None):
         with self._upload_lock:
             with self._lock:
-                with self.db.connect() as conn:
-                    documents, counts = self.db.delete_knowledge_base(conn, kb_id, expected_updated_at)
+                if self.dual:
+                    documents, counts = self.db.drop(kb_id, expected_updated_at, self._build_bm25_index)
+                else:
+                    with self.db.connect() as conn:
+                        documents, counts = self.db.delete_knowledge_base(conn, kb_id, expected_updated_at)
                 self._bm25_indexes.pop(kb_id, None)
             cleanup = self._cleanup_deleted_base_files(kb_id, documents)
             return {"knowledge_base_id": kb_id, "deleted": True, **counts, "file_cleanup": cleanup}
@@ -482,56 +534,129 @@ class KnowledgeBase:
     def create_knowledge_base(self, name, description):
         with self._lock:
             row = self.db.create_knowledge_base(uuid4(), name, description)
-            self._bm25_indexes[row["id"]] = (None, [], [])
+            self._bm25_indexes[row["id"]] = BM25Index()
             return row
 
     def search(self, query: str, top_k: int = 5, kb_id: UUID = DEFAULT_KB_ID):
-        with self._lock:
-            if self.db.count(kb_id) == 0:
+        # The version check, any recovery, ANN and fallback see one committed
+        # snapshot even if a different worker updates the document mid-query.
+        with self._lock, self.db.snapshot(kb_id) as (conn, state):
+            index = self._bm25_indexes.get(kb_id)
+            if index is None or index.version != state["version"]:
+                self._restore_bm25(conn, kb_id, state)
+            allowed = state.get("allowed")
+            if not state["populated"] or allowed == []:
                 return {"vector_results": [], "bm25_results": []}
+            embedding = self._embedding_function([query])[0]
+            options = {"seq": state["version"]} if self.dual else {}
+            mask = None
+            if allowed is not None:
+                index = self._bm25_indexes[kb_id]
+                scope = tenant_scope.get()
+                mask = index.visibility_mask(allowed, (scope.tenant, scope.uid, scope.version))
+                options.update(allowed=allowed, coverage=int(mask.sum()) / max(len(index.rows),1))
             return {
-                "vector_results": self._vector_search(query, top_k, kb_id),
-                "bm25_results": self._bm25_search(query, top_k, kb_id),
+                "vector_results": self.db.vectors.run(conn, kb_id, vector_literal(embedding),
+                                                       self.EMBEDDING_MODEL, len(embedding), top_k, **options),
+                "bm25_results": self._bm25_search(query, top_k, kb_id, mask),
             }
 
-    def _vector_search(self, query, top_k, kb_id):
-        embedding = self._embedding_function([query])[0]
-        return self.db.vector_search(kb_id, embedding, self.EMBEDDING_MODEL, top_k)
-
-    def _bm25_search(self, query, top_k, kb_id):
+    def _bm25_search(self, query, top_k, kb_id, mask=None):
         query_tokens = self._tokenize(query)
         if kb_id not in self._bm25_indexes:
             self._rebuild_bm25_index(kb_id)
-        bm25, rows, tokenized_documents = self._bm25_indexes[kb_id]
-        if not query_tokens or bm25 is None:
-            return []
-        scores = bm25.get_scores(query_tokens)
-        query_set = set(query_tokens)
-        ranked_indices = sorted(range(len(scores)), key=lambda idx: float(scores[idx]), reverse=True)
-        items = []
-        for idx in ranked_indices:
-            if not query_set.intersection(tokenized_documents[idx]):
-                continue
-            items.append({
-                **rows[idx],
-                "rank": len(items) + 1,
-                "score": round(float(scores[idx]), 4),
-            })
-            if len(items) >= top_k:
-                break
-        return items
+        return self._bm25_indexes[kb_id].search(query_tokens, top_k, mask)
 
-    def _build_bm25_index(self, source_rows):
-        rows, tokens = [], []
-        for row in source_rows:
-            terms = self._tokenize(row.get("retrieval_text") or "\n".join([*row["heading_path"], row["content"]]))
-            if terms:
-                rows.append(row)
-                tokens.append(terms)
-        return BM25Okapi(tokens) if tokens else None, rows, tokens
+    def _build_bm25_index(self, source_rows, conn=None, snapshots=None):
+        if conn is not None:
+            snapshots = []
+
+        def read_counts(row, text):
+            counts = row.pop("_counts", None)
+            saved = row.pop("_signature", None)
+            digest = hashlib.sha256(self._tokenizer_key + text.encode())
+
+            def signature(values):
+                checksum = digest.copy()
+                checksum.update(json.dumps(values, sort_keys=True, ensure_ascii=False).encode())
+                return checksum.hexdigest()
+
+            if isinstance(counts, dict) and saved == signature(counts):
+                return counts
+            counts = Counter(self._tokenize(text))
+            if snapshots is not None:
+                snapshots.append((row["chunk_id"], signature(counts), counts))
+            return counts
+
+        index = BM25Index.build(source_rows, self._tokenize, read_counts=read_counts)
+        if snapshots and conn is not None:
+            self.db.save_snapshots(conn, snapshots)
+        return index
+
+    def _restore_bm25(self, conn, kb_id, state, persist=False):
+        self._bm25_indexes.pop(kb_id, None)
+        rows = (self.db.rows(conn, kb_id, state["version"]) if self.dual
+                else self.db.retrieval_rows(kb_id, conn=conn))
+        index = self._build_bm25_index(rows, conn if persist else None)
+        index.version = state["version"]
+        if state["tail_document"]:
+            index.tail = {cid: index.rows[cid]["chunk_index"]
+                          for cid in index.documents.get(state["tail_document"], ())}
+        self._bm25_indexes[kb_id] = index
 
     def _rebuild_bm25_index(self, kb_id):
-        self._bm25_indexes[kb_id] = self._build_bm25_index(self.db.retrieval_rows(kb_id))
+        if self.dual:
+            with self.db.snapshot(kb_id) as (conn, state):
+                self._restore_bm25(conn, kb_id, state)
+            return
+        with self.db.connect() as conn:
+            # Serialize initial backfill with other workers and document writes.
+            conn.execute("SELECT id FROM knowledge_bases WHERE id = %s FOR UPDATE", (kb_id,))
+            self._restore_bm25(conn, kb_id, self.db.search_state(conn, kb_id), persist=True)
+
+    @contextmanager
+    def _index_write(self, kb_id, document_ids, append=False):
+        """Prepare changed documents before commit and publish under the search lock."""
+        if self.dual:
+            from .index_sync import Batch
+            batch = Batch(kb_id)
+            yield batch
+            if not document_ids:
+                return
+            if set(document_ids) != set(batch.changes):
+                raise RuntimeError("不完整的文档批次")
+            # The old generation remains readable during preparation and retries.
+            job, delta = self.db.sync(batch, self._build_bm25_index, append)
+            with self._lock:
+                self._cache_delta(kb_id, document_ids, delta, job["seq"], append, job["previous_seq"])
+            return
+        with self._lock:
+            with self.db.connect() as conn:
+                conn.execute("SELECT id FROM knowledge_bases WHERE id = %s FOR UPDATE", (kb_id,))
+                yield conn
+                if not document_ids:
+                    return
+                rows = self.db.retrieval_rows(kb_id, document_ids, conn)
+                if append:
+                    rows.sort(key=lambda r: r["chunk_index"])
+                delta = self._build_bm25_index(rows, conn)
+                version = self.db.advance_bm25(conn, kb_id, document_ids[0] if append else None)
+            self._cache_delta(kb_id, document_ids, delta, version, append, version - 1)
+
+    def _cache_delta(self, kb_id, document_ids, delta, version, append, expected):
+        # Commit succeeded. Never report a failed upload or remove its file
+        # if publication fails. The next search rebuilds from PostgreSQL.
+        index = self._bm25_indexes.get(kb_id)
+        if index is not None and index.version >= version:
+            return
+        if index is None or index.version != expected:
+            self._bm25_indexes.pop(kb_id, None)
+            return
+        try:
+            index.publish(document_ids, delta, version, append)
+        except Exception:
+            self._bm25_indexes.pop(kb_id, None)
+            logger.exception("BM25 publication failed for %s at version %s", kb_id, version)
 
     async def search_async(self, query: str, top_k: int = 5, kb_id: UUID = DEFAULT_KB_ID):
         return await asyncio.to_thread(self.search, query, top_k, kb_id)

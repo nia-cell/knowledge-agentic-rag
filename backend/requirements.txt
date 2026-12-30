@@ -8,3 +8,6 @@ posthog<6
 rank-bm25==0.2.2
 jieba==0.42.1
 psycopg[binary]==3.2.9
+PyMySQL[rsa]==1.1.2
+PyJWT==2.15.1
+argon2-cffi==25.1.0

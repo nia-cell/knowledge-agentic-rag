@@ -12,7 +12,7 @@ from .cleaner import clean_text
 from .models import DocumentBlock, ParsedDocument, TextDocument
 
 
-SUPPORTED_SUFFIXES = {".txt", ".json", ".pdf", ".docx", ".pptx", ".md", ".markdown", ".html", ".htm"}
+SUPPORTED_SUFFIXES = {".txt", ".json", ".pdf", ".docx", ".pptx", ".xlsx", ".md", ".markdown", ".html", ".htm"}
 
 
 class DocumentParseError(ValueError):
@@ -45,7 +45,7 @@ class DocumentLoader:
                 artifacts.mkdir(parents=True, exist_ok=True)
                 options.artifacts_path = artifacts
             self._converter = DocumentConverter(
-                allowed_formats=[InputFormat.PDF, InputFormat.DOCX, InputFormat.PPTX, InputFormat.MD, InputFormat.HTML],
+                allowed_formats=[InputFormat.PDF, InputFormat.DOCX, InputFormat.PPTX, InputFormat.XLSX, InputFormat.MD, InputFormat.HTML],
                 format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)},
             )
         return self._converter
@@ -108,9 +108,48 @@ class DocumentLoader:
                     raise DocumentParseError("JSON 文档数组为空")
                 return [self.from_text(doc.title, doc.content, "json") for doc in docs]
 
+            if suffix == ".xlsx":
+                try:
+                    return [self._parse_docling(filename, content)]
+                except DocumentParseError:
+                    raise
+                except Exception as exc:
+                    raise DocumentParseError("无法解析 Excel，请检查文件是否损坏、加密或格式不正确") from exc
             return [self._parse_docling(filename, content)]
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
             raise DocumentParseError("文本编码、JSON 或解析数据格式不正确") from exc
+
+    @staticmethod
+    def _workbook_document(source):
+        """Docling stores sheet names on groups, which its Markdown export omits."""
+        from docling_core.types.doc import DoclingDocument, TableItem, TextItem
+        from docling_core.types.doc.document import ContentLayer, DocItemLabel
+
+        doc = DoclingDocument(name=source.name, origin=source.origin)
+        for group in source.groups:
+            if group.content_layer != ContentLayer.BODY or not group.name.startswith("sheet: "):
+                continue
+            heading = None
+            for ref in group.children:
+                item = ref.resolve(source)
+                if isinstance(item, TableItem):
+                    if not any(cell.text.strip() for cell in item.data.table_cells):
+                        continue
+                elif not isinstance(item, TextItem) or not item.text.strip():
+                    continue
+                if heading is None:
+                    heading = doc.add_heading(text=group.name.removeprefix("sheet: "), level=1)
+                if isinstance(item, TableItem) and item.data.num_rows == 1:
+                    # A standalone row has no data below the putative header.
+                    text = " | ".join(cell.text for cell in item.data.table_cells)
+                    doc.add_text(text=text, label=DocItemLabel.TEXT, parent=heading)
+                elif isinstance(item, TableItem):
+                    doc.add_table(data=item.data, parent=heading)
+                else:
+                    doc.add_text(text=item.text, label=item.label, parent=heading)
+        if not doc.texts:
+            raise DocumentParseError("Excel 可见工作表中没有可读取的数据，请检查公式是否已保存计算结果")
+        return doc
 
     def _parse_docling(self, filename: str, content: bytes) -> ParsedDocument:
         from docling.datamodel.base_models import DocumentStream, ConversionStatus
@@ -126,6 +165,8 @@ class DocumentLoader:
                 raise DocumentParseError(f"Docling 解析未完整成功（{result.status.value}）")
 
             doc = result.document
+            if Path(filename).suffix.lower() == ".xlsx":
+                doc = self._workbook_document(doc)
             blocks = []
             for item, _ in doc.iterate_items():
                 if isinstance(item, TableItem):

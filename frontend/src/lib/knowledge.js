@@ -1,8 +1,31 @@
 const API_BASE = '/api'
 export const DEFAULT_KB_ID = '00000000-0000-4000-8000-000000000001'
 
+let accessToken = ''
+export function setToken(token) { accessToken = token }
+
+export function accessRequest(path, method = 'GET', body) {
+  return requestJson('/access/' + path, {
+    method, headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined
+  })
+}
+
+export function accountRequest(path, method = 'GET', body) {
+  return requestJson('/auth/' + path, {
+    method, headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined
+  })
+}
+
 async function requestJson(path, options = {}) {
-  const response = await fetch(API_BASE + path, options)
+  const token = accessToken
+  const headers = new Headers(options.headers)
+  if (token) headers.set('Authorization', 'Bearer ' + token)
+  const response = await fetch(API_BASE + path, { ...options, headers, cache: 'no-store' })
+  if (response.status === 401 && token && token === accessToken && path !== '/auth/password') {
+    window.dispatchEvent(new Event('knowledge-session-ended'))
+  }
   const data = await response.json()
   if (!response.ok) {
     const detail = data.detail ?? response.statusText
@@ -25,6 +48,14 @@ export function requestKnowledgeBases() {
 export function createKnowledgeBase(name, description = '') {
   return requestJson('/knowledge/bases', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, description })
+  })
+}
+
+export function updateKnowledgeBase(base, name, description) {
+  const params = new URLSearchParams({ expected_updated_at: base.updated_at })
+  return requestJson(`/knowledge/bases/${base.id}?${params}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, description })
   })
 }
@@ -73,10 +104,10 @@ export function addKnowledge(documents, knowledgeBaseId) {
   })
 }
 
-export function uploadKnowledge(file, knowledgeBaseId) {
+export function uploadKnowledge(file, knowledgeBaseId, job) {
   const body = new FormData()
   body.append('file', file)
-  return requestJson('/knowledge/upload?' + knowledgeBaseQuery(knowledgeBaseId), { method: 'POST', body })
+  return requestJson('/knowledge/upload?' + knowledgeBaseQuery(knowledgeBaseId), { method: 'POST', body, headers: job ? {'X-Upload-ID':job} : {} })
 }
 
 
